@@ -1,6 +1,18 @@
 import type { ChatMsg } from '@/api/client';
-import { mainApiAvailable, requestCompletion, requestViaMainApi } from '@/api/client';
-import { apiSettings, engineActiveHere, getChannelForTask } from '@/api/settings';
+import {
+  connectionProfileAvailable,
+  mainApiAvailable,
+  requestCompletion,
+  requestViaConnectionProfile,
+  requestViaMainApi,
+} from '@/api/client';
+import {
+  apiSettings,
+  engineActiveHere,
+  getChannelForTask,
+  getConnectionProfileById,
+  getConnectionProfileIdForTask,
+} from '@/api/settings';
 import type { TaskType } from '@/api/settings';
 import type { STMessage, WorldInfoEntry } from '@/st/context';
 import { getContext, getCheckWorldInfo, getEjsTemplate, setMessageText } from '@/st/context';
@@ -959,6 +971,7 @@ async function syncWindowHiddenState(chat: STMessage[]): Promise<void> {
  */
 /**
  * 解析某摘要任务实际怎么发请求:
+ *  - 指派了酒馆 API 预设(st_profile:<id>) → 用 ConnectionManagerRequestService(只用 API 连接,不套补全预设);
  *  - 指派了副 API 渠道 → 用该渠道(requestCompletion);
  *  - 未指派(空)→ 跟随主 API(requestViaMainApi → generateRaw,用主界面当前在用的 API,不带聊天历史)。
  * 主 API 也不可用(ST 无 generateRaw)时返回 error,调用方据此早退并写 lastError。
@@ -966,6 +979,23 @@ async function syncWindowHiddenState(chat: STMessage[]): Promise<void> {
 function resolveSender(
   task: TaskType,
 ): { send: (messages: ChatMsg[]) => Promise<string>; label: string } | { error: string } {
+  const profileId = getConnectionProfileIdForTask(task);
+  if (profileId) {
+    if (!connectionProfileAvailable()) {
+      return {
+        error: '已指派酒馆 API 预设，但当前酒馆不支持 ConnectionManagerRequestService（请改用副 API 渠道或跟随主 API）',
+      };
+    }
+    const profile = getConnectionProfileById(profileId);
+    if (!profile) {
+      return { error: '指派的酒馆 API 预设已不存在，请在「设置 → 副 API」重新选择' };
+    }
+    const modelSuffix = profile.model ? `(${profile.model})` : '';
+    return {
+      send: messages => requestViaConnectionProfile(profile.id, messages),
+      label: `酒馆 API 预设「${profile.name}」${modelSuffix}`,
+    };
+  }
   const channel = getChannelForTask(task);
   if (channel) {
     return { send: messages => requestCompletion(channel, messages), label: `渠道「${channel.name}」(${channel.model})` };

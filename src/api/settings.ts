@@ -45,6 +45,110 @@ export interface ApiChannel {
    * 跨插件:与柏宝绘/柏宝砚共享同一份渠道(baibai_api_channels),三家字段名一致。
    */
   reasoningEffort: string;
+  /**
+   * 自定义请求头(键值对象),如 { "HTTP-Referer": "https://...", "X-Custom-Key": "xxx" }。
+   * 为空对象或未设时保持原有行为不变;非空时经酒馆 custom 源的 custom_include_headers 透传。
+   */
+  customHeaders?: Record<string, string>;
+}
+
+/** 任务指派值前缀:命中该前缀表示调用酒馆「连接管理(Connection Manager)」里已保存的 API 连接预设。 */
+export const ST_PROFILE_ASSIGN_PREFIX = 'st_profile:';
+
+/** 酒馆连接管理(Connection Manager)中的单条 API 连接预设(仅取展示与路由所需字段)。 */
+export interface STConnectionProfile {
+  id: string;
+  name: string;
+  mode?: string;
+  api?: string;
+  model?: string;
+  preset?: string;
+}
+
+export function isConnectionProfileAssignment(value: string | undefined | null): boolean {
+  return typeof value === 'string' && value.startsWith(ST_PROFILE_ASSIGN_PREFIX) && value.length > ST_PROFILE_ASSIGN_PREFIX.length;
+}
+
+export function makeConnectionProfileAssignment(profileId: string): string {
+  return `${ST_PROFILE_ASSIGN_PREFIX}${profileId}`;
+}
+
+export function parseConnectionProfileId(value: string | undefined | null): string | null {
+  if (!isConnectionProfileAssignment(value)) return null;
+  return value!.slice(ST_PROFILE_ASSIGN_PREFIX.length);
+}
+
+/** 规整自定义请求头对象:去除空键、修剪首尾空白、统一转为字符串值。 */
+export function normalizeCustomHeaders(raw: unknown): Record<string, string> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const key = k.trim();
+    if (!key) continue;
+    if (v === undefined || v === null) continue;
+    out[key] = String(v).trim();
+  }
+  return out;
+}
+
+/**
+ * 解析用户在文本框输入的自定义请求头:
+ * - 支持直接粘贴 JSON 对象(如 {"X-Key":"123","HTTP-Referer":"https://..."});
+ * - 支持逐行 Key: Value 格式(忽略空行和 # 注释行,按首个冒号切分以保留 URL 中的冒号)。
+ */
+export function parseCustomHeadersText(raw: string): { headers: Record<string, string>; error: string } {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) return { headers: {}, error: '' };
+
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return { headers: {}, error: '自定义请求头 JSON 必须是键值对象（如 {"X-Key": "value"}）' };
+      }
+      const headers: Record<string, string> = {};
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        const key = k.trim();
+        if (!key) return { headers: {}, error: '自定义请求头 JSON 中存在空键名' };
+        if (v !== null && typeof v === 'object') {
+          return { headers: {}, error: `请求头「${key}」的值不能是对象或数组` };
+        }
+        headers[key] = String(v ?? '').trim();
+      }
+      return { headers, error: '' };
+    } catch (e) {
+      return {
+        headers: {},
+        error: `自定义请求头 JSON 解析失败：${e instanceof Error ? e.message : String(e)}`,
+      };
+    }
+  }
+
+  const headers: Record<string, string> = {};
+  const lines = trimmed.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i].trim();
+    if (!line || line.startsWith('#')) continue;
+    const colon = line.indexOf(':');
+    if (colon <= 0) {
+      return { headers: {}, error: `第 ${i + 1} 行格式无效，请使用「Header-Name: Value」格式` };
+    }
+    const key = line.slice(0, colon).trim();
+    const val = line.slice(colon + 1).trim();
+    if (!key) {
+      return { headers: {}, error: `第 ${i + 1} 行缺少请求头名称` };
+    }
+    headers[key] = val;
+  }
+  return { headers, error: '' };
+}
+
+/** 把自定义请求头对象格式化为易读的逐行 Key: Value 文本。 */
+export function formatCustomHeadersText(headers?: Record<string, string>): string {
+  const normalized = normalizeCustomHeaders(headers);
+  return Object.entries(normalized)
+    .map(([k, v]) => `${k}: ${v}`)
+    .join('\n');
 }
 
 export type TaskType = 'summary' | 'resummary';
@@ -566,6 +670,8 @@ function normalizeChannel(c: Partial<ApiChannel>): ApiChannel {
       : [],
     // 后加字段:老渠道无此键 → 空串(auto,不发参数),行为与加字段前完全一致
     reasoningEffort: typeof c.reasoningEffort === 'string' ? c.reasoningEffort.trim() : '',
+    // 自定义请求头:老渠道无此键 → 空对象,保持与历史行为一致
+    customHeaders: normalizeCustomHeaders(c.customHeaders),
   };
 }
 
@@ -666,10 +772,18 @@ function applySharedChannels(store: SharedChannelsStore): void {
   sharedChannelsFingerprint = fingerprint;
 
   const ids = new Set(apiSettings.channels.map(channel => channel.id));
-  if (apiSettings.assignments.summary && !ids.has(apiSettings.assignments.summary)) {
+  if (
+    apiSettings.assignments.summary &&
+    !isConnectionProfileAssignment(apiSettings.assignments.summary) &&
+    !ids.has(apiSettings.assignments.summary)
+  ) {
     apiSettings.assignments.summary = '';
   }
-  if (apiSettings.assignments.resummary && !ids.has(apiSettings.assignments.resummary)) {
+  if (
+    apiSettings.assignments.resummary &&
+    !isConnectionProfileAssignment(apiSettings.assignments.resummary) &&
+    !ids.has(apiSettings.assignments.resummary)
+  ) {
     apiSettings.assignments.resummary = '';
   }
 }
@@ -934,6 +1048,7 @@ export function newChannel(): ApiChannel {
     stream: false,
     excludeParams: [],
     reasoningEffort: '',
+    customHeaders: {},
   };
 }
 
@@ -978,8 +1093,43 @@ export function engineActiveHere(): boolean {
 
 export function getChannelForTask(task: TaskType): ApiChannel | null {
   const id = apiSettings.assignments[task];
-  if (!id) return null;
+  if (!id || isConnectionProfileAssignment(id)) return null;
   return apiSettings.channels.find(c => c.id === id) ?? null;
+}
+
+/** 读取酒馆连接管理(Connection Manager)中已保存的 API 连接预设列表。 */
+export function getConnectionProfiles(): STConnectionProfile[] {
+  const ctx = getContext();
+  const cm = ctx?.extensionSettings?.connectionManager as { profiles?: unknown } | undefined;
+  if (!cm || !Array.isArray(cm.profiles)) return [];
+  const out: STConnectionProfile[] = [];
+  for (const raw of cm.profiles) {
+    if (!raw || typeof raw !== 'object') continue;
+    const item = raw as Record<string, unknown>;
+    const id = typeof item.id === 'string' ? item.id.trim() : '';
+    if (!id) continue;
+    const name = typeof item.name === 'string' && item.name.trim() ? item.name.trim() : id;
+    out.push({
+      id,
+      name,
+      mode: typeof item.mode === 'string' ? item.mode : undefined,
+      api: typeof item.api === 'string' ? item.api : undefined,
+      model: typeof item.model === 'string' ? item.model : undefined,
+      preset: typeof item.preset === 'string' ? item.preset : undefined,
+    });
+  }
+  return out;
+}
+
+/** 按 id 查找酒馆连接管理中的 API 连接预设。 */
+export function getConnectionProfileById(profileId: string): STConnectionProfile | null {
+  if (!profileId) return null;
+  return getConnectionProfiles().find(p => p.id === profileId) ?? null;
+}
+
+/** 获取指定任务指派的酒馆 API 预设 id(未指派或指派为副渠道时返回 null)。 */
+export function getConnectionProfileIdForTask(task: TaskType): string | null {
+  return parseConnectionProfileId(apiSettings.assignments[task]);
 }
 
 /**

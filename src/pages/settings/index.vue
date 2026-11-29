@@ -4,8 +4,22 @@ import ConfirmDialog from '@/components/ConfirmDialog.vue';
 import BbsSelect from '@/components/BbsSelect.vue';
 import Icon from '@/components/Icon.vue';
 import ModalMask from '@/components/ModalMask.vue';
-import { fetchModels, testChannel } from '@/api/client';
-import { apiSettings, newChannel, resolveVectorModel, sanitizeTagName, type ApiChannel, type Verbosity } from '@/api/settings';
+import { connectionProfileAvailable, fetchModels, testChannel, testConnectionProfile } from '@/api/client';
+import {
+  apiSettings,
+  formatCustomHeadersText,
+  getConnectionProfiles,
+  makeConnectionProfileAssignment,
+  newChannel,
+  onSettingsReady,
+  parseConnectionProfileId,
+  parseCustomHeadersText,
+  resolveVectorModel,
+  sanitizeTagName,
+  type ApiChannel,
+  type STConnectionProfile,
+  type Verbosity,
+} from '@/api/settings';
 import { getContext } from '@/st/context';
 import {
   JAILBREAK_PROMPT,
@@ -56,11 +70,57 @@ const VERBOSITY_OPTIONS: { value: Verbosity; label: string }[] = [
   { value: 'concise', label: '精简' },
 ];
 
-/** 任务指派下拉:空串 = 跟随主 API,其余为副渠道 id(未命名渠道给个占位名,免空白选项) */
-const channelOptions = computed(() => [
-  { value: '', label: '跟随主 API' },
-  ...apiSettings.channels.map(c => ({ value: c.id, label: c.name || '未命名渠道' })),
-]);
+/* —— 酒馆连接管理(Connection Manager)API 连接预设 —— */
+const connectionProfiles = ref<STConnectionProfile[]>([]);
+const hasConnectionManager = ref(false);
+const profileTestResult = ref('');
+const profileTesting = ref(false);
+
+function refreshConnectionProfiles(showToast = false) {
+  hasConnectionManager.value = connectionProfileAvailable();
+  connectionProfiles.value = getConnectionProfiles();
+  if (showToast) {
+    toast(`已刷新酒馆 API 预设（共 ${connectionProfiles.value.length} 个）`, 'info');
+  }
+}
+onMounted(() => refreshConnectionProfiles(false));
+onSettingsReady(() => refreshConnectionProfiles(false));
+
+const summaryProfileId = computed(() => parseConnectionProfileId(apiSettings.assignments.summary));
+const resummaryProfileId = computed(() => parseConnectionProfileId(apiSettings.assignments.resummary));
+
+async function doTestProfile(profileId: string, label: string) {
+  if (!profileId || profileTesting.value) return;
+  profileTesting.value = true;
+  profileTestResult.value = `正在测试「${label}」…`;
+  try {
+    const r = await testConnectionProfile(profileId);
+    profileTestResult.value = `${label}：${r.message}`;
+  } finally {
+    profileTesting.value = false;
+  }
+}
+
+/** 任务指派下拉:空串 = 跟随主 API,副渠道 id,或 st_profile:<id> 酒馆 API 连接预设 */
+const channelOptions = computed(() => {
+  const opts: { value: string; label: string }[] = [
+    { value: '', label: '跟随主 API' },
+    ...apiSettings.channels.map(c => ({ value: c.id, label: c.name || '未命名渠道' })),
+    ...connectionProfiles.value.map(p => ({
+      value: makeConnectionProfileAssignment(p.id),
+      label: `[酒馆API预设] ${p.name}${p.model ? ` (${p.model})` : ''}`,
+    })),
+  ];
+  const existing = new Set(opts.map(o => o.value));
+  for (const raw of [apiSettings.assignments.summary, apiSettings.assignments.resummary]) {
+    const pid = parseConnectionProfileId(raw);
+    if (pid && !existing.has(raw)) {
+      opts.push({ value: raw, label: `[酒馆API预设·未找到] ${pid}` });
+      existing.add(raw);
+    }
+  }
+  return opts;
+});
 
 /* —— 悬浮球自定义图标:选图 → 压缩上传到 ST 服务器 → 存路径串(跨设备同步) —— */
 const orbFileInput = ref<HTMLInputElement | null>(null);
@@ -120,11 +180,30 @@ const excludeParamsText = computed<string>({
   },
 });
 
+// 自定义请求头:支持逐行 Key: Value 或 JSON 对象,实时校验并同步到草稿对象供测试/拉取模型直接生效。
+const customHeadersText = ref('');
+const customHeadersError = ref('');
+function syncCustomHeadersDraft(raw: string): boolean {
+  customHeadersText.value = raw;
+  const { headers, error } = parseCustomHeadersText(raw);
+  customHeadersError.value = error;
+  if (!error && editingChannel.value) {
+    editingChannel.value.customHeaders = headers;
+  }
+  return !error;
+}
+function onCustomHeadersInput(event: Event) {
+  const val = (event.target as HTMLTextAreaElement).value;
+  syncCustomHeadersDraft(val);
+}
+
 function addChannel(scope: ChannelScope = 'api') {
   showKey.value = false;
   editingScope.value = scope;
   editingId.value = null; // null = 新建,完成时 push
   editingChannel.value = newChannel(); // 草稿,尚未进 apiSettings
+  customHeadersText.value = '';
+  customHeadersError.value = '';
 }
 function openChannel(id: string, scope: ChannelScope = 'api') {
   const src = channelsOf(scope).find(c => c.id === id);
@@ -133,17 +212,24 @@ function openChannel(id: string, scope: ChannelScope = 'api') {
   editingScope.value = scope;
   editingId.value = id;
   editingChannel.value = cloneChannel(src); // 编辑草稿副本,不动真身
+  customHeadersText.value = formatCustomHeadersText(editingChannel.value.customHeaders);
+  customHeadersError.value = '';
 }
 /** 取消(× / 点遮罩):丢弃草稿,不写回 apiSettings(无论新建还是编辑,改动都作废)。 */
 function closeChannel() {
   showKey.value = false;
   editingId.value = null;
   editingChannel.value = null;
+  customHeadersText.value = '';
+  customHeadersError.value = '';
 }
 /** 完成:把草稿写回 apiSettings —— 新建则 push,编辑则按 id 覆盖。此时才触发存盘。 */
 function confirmChannel() {
   const draft = editingChannel.value;
   if (draft) {
+    if (!syncCustomHeadersDraft(customHeadersText.value)) {
+      return;
+    }
     draft.timeoutSec =
       Number.isFinite(draft.timeoutSec) && draft.timeoutSec > 0
         ? Math.floor(draft.timeoutSec)
@@ -160,6 +246,8 @@ function confirmChannel() {
   showKey.value = false;
   editingId.value = null;
   editingChannel.value = null;
+  customHeadersText.value = '';
+  customHeadersError.value = '';
 }
 // 删除渠道前的二次确认:点删除先开确认弹窗,确认后才真正删。
 const confirmDeleteOpen = ref(false);
@@ -187,6 +275,10 @@ function removeChannel(id: string) {
 
 const testing = ref<Record<string, string>>({});
 async function doTest(ch: ApiChannel) {
+  if (editingChannel.value && ch.id === editingChannel.value.id && !syncCustomHeadersDraft(customHeadersText.value)) {
+    testing.value[ch.id] = customHeadersError.value;
+    return;
+  }
   testing.value[ch.id] = '测试中…';
   const r = await testChannel(ch);
   testing.value[ch.id] = r.message;
@@ -196,6 +288,10 @@ async function doTest(ch: ApiChannel) {
 const models = ref<Record<string, string[]>>({});
 const loadingModels = ref<Record<string, boolean>>({});
 async function pullModels(ch: ApiChannel) {
+  if (editingChannel.value && ch.id === editingChannel.value.id && !syncCustomHeadersDraft(customHeadersText.value)) {
+    testing.value[ch.id] = customHeadersError.value;
+    return;
+  }
   loadingModels.value[ch.id] = true;
   testing.value[ch.id] = '';
   try {
@@ -910,6 +1006,40 @@ function exportPublicApiDocument() {
             <BbsSelect v-model="apiSettings.assignments.resummary" :options="channelOptions" class="bbs-assign-select" aria-label="总结使用的渠道" />
           </div>
         </div>
+        <div v-if="hasConnectionManager || connectionProfiles.length" class="bbs-profile-bar">
+          <span class="bbs-field-hint bbs-profile-hint">
+            已读取 {{ connectionProfiles.length }} 个酒馆 API 预设（仅借用 API 连接，不套用补全预设）
+          </span>
+          <div class="bbs-profile-actions">
+            <button
+              v-if="summaryProfileId"
+              class="bbs-btn bbs-btn-sm"
+              type="button"
+              :disabled="profileTesting"
+              @click="doTestProfile(summaryProfileId, '摘要预设')"
+            >
+              <Icon name="plug" /> 测摘要
+            </button>
+            <button
+              v-if="resummaryProfileId && resummaryProfileId !== summaryProfileId"
+              class="bbs-btn bbs-btn-sm"
+              type="button"
+              :disabled="profileTesting"
+              @click="doTestProfile(resummaryProfileId, '总结预设')"
+            >
+              <Icon name="plug" /> 测总结
+            </button>
+            <button
+              class="bbs-icon-mini"
+              type="button"
+              title="刷新酒馆 API 预设列表"
+              @click="refreshConnectionProfiles(true)"
+            >
+              <Icon name="refresh" />
+            </button>
+          </div>
+        </div>
+        <p v-if="profileTestResult" class="bbs-channel-test">{{ profileTestResult }}</p>
         <p class="bbs-field-hint">推荐使用DeepSeek或豆包，不推荐Gemini，甲太厚</p>
 
         <hr class="bbs-rule" />
@@ -1779,6 +1909,19 @@ function exportPublicApiDocument() {
           />
           <span class="bbs-field-hint">这些参数会在发请求前从请求体里删除,用于规避不接受该参数的兼容端点报错。逗号分隔,留空则不排除。</span>
         </label>
+        <label class="bbs-modal-field">
+          <span class="bbs-modal-label">自定义请求头</span>
+          <textarea
+            :value="customHeadersText"
+            class="bbs-input bbs-headers-area"
+            rows="3"
+            spellcheck="false"
+            placeholder="每行一个 Header，或填 JSON 对象，如：&#10;User-Agent: opencode/1.0&#10;X-Custom-Header: value"
+            @input="onCustomHeadersInput"
+          ></textarea>
+          <span v-if="customHeadersError" class="bbs-headers-error">{{ customHeadersError }}</span>
+          <span class="bbs-field-hint">支持逐行「Key: Value」或 JSON 对象，留空不发送。填写后会经酒馆 custom 源透传请求头（测试渠道与拉取模型同步生效）。</span>
+        </label>
         <p v-if="testing[editingChannel.id]" class="bbs-channel-test">{{ testing[editingChannel.id] }}</p>
 
         <footer class="bbs-modal-foot">
@@ -2423,6 +2566,36 @@ function exportPublicApiDocument() {
   font-size: 12px;
   color: var(--bbs-ink-soft);
   word-break: break-all;
+}
+.bbs-profile-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+  flex-wrap: wrap;
+}
+.bbs-profile-hint {
+  margin: 0;
+  flex: 1 1 180px;
+}
+.bbs-profile-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+.bbs-headers-area {
+  min-height: 72px;
+  resize: vertical;
+  font-family: var(--bbs-font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.bbs-headers-error {
+  font-size: 12px;
+  color: var(--bbs-warning);
+  line-height: 1.4;
 }
 
 /* 摘要设置控件 */

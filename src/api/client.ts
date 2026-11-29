@@ -1,5 +1,5 @@
 import { getContext } from '@/st/context';
-import type { ApiChannel } from './settings';
+import { normalizeCustomHeaders, type ApiChannel } from './settings';
 
 /**
  * 通过 SillyTavern 的服务端代理调用任意 OpenAI 兼容端点。
@@ -132,6 +132,28 @@ export async function requestCompletion(
  *
  * (与柏宝绘 src/api/client.ts 的同名函数同源,行为保持一致。)
  */
+/**
+ * 组装发给 ST custom 源的 custom_include_headers 对象:
+ * - 默认注入 Authorization: Bearer <key>(custom 源不读 proxy_password,必须显式覆盖,防串用 ST 自存密钥);
+ * - 用户在 customHeaders 里显式写了 Authorization(不区分大小写)时,以用户自定义值为准,避免大小写重复键。
+ */
+function buildCustomIncludeHeaders(
+  channelKey: string,
+  customHeaders?: Record<string, string>,
+): Record<string, string> {
+  const merged: Record<string, string> = {
+    Authorization: `Bearer ${channelKey || ''}`,
+  };
+  const extra = normalizeCustomHeaders(customHeaders);
+  for (const [k, v] of Object.entries(extra)) {
+    if (/^authorization$/i.test(k)) {
+      delete merged.Authorization;
+    }
+    merged[k] = v;
+  }
+  return merged;
+}
+
 export function buildRequestBody(
   channel: ApiChannel,
   messages: ChatMsg[],
@@ -139,6 +161,10 @@ export function buildRequestBody(
   stream: boolean,
 ): Record<string, unknown> {
   const effort = channel.reasoningEffort?.trim() ?? '';
+  const extraHeaders = normalizeCustomHeaders(channel.customHeaders);
+  const hasCustomHeaders = Object.keys(extraHeaders).length > 0;
+  const useCustomSource = Boolean(effort || hasCustomHeaders);
+
   const common = {
     model: channel.model,
     messages,
@@ -152,20 +178,23 @@ export function buildRequestBody(
     frequency_penalty: 0,
   };
 
-  const body: Record<string, unknown> = effort
-    ? {
-        chat_completion_source: 'custom',
-        custom_url: reverseProxy,
-        custom_include_headers: JSON.stringify({ Authorization: `Bearer ${channel.key || ''}` }),
-        custom_include_body: JSON.stringify({ reasoning_effort: effort }),
-        ...common,
-      }
-    : {
-        chat_completion_source: 'openai',
-        reverse_proxy: reverseProxy,
-        proxy_password: channel.key || '',
-        ...common,
-      };
+  let body: Record<string, unknown>;
+  if (useCustomSource) {
+    body = {
+      chat_completion_source: 'custom',
+      custom_url: reverseProxy,
+      custom_include_headers: JSON.stringify(buildCustomIncludeHeaders(channel.key || '', extraHeaders)),
+      ...(effort ? { custom_include_body: JSON.stringify({ reasoning_effort: effort }) } : {}),
+      ...common,
+    };
+  } else {
+    body = {
+      chat_completion_source: 'openai',
+      reverse_proxy: reverseProxy,
+      proxy_password: channel.key || '',
+      ...common,
+    };
+  }
 
   // 排除参数:把用户指定的字段从 body 删掉,规避不接受这些参数的兼容端点报错。
   // 注:固定路由字段(chat_completion_source/reverse_proxy 等)不应被删,但全凭用户填写,
@@ -303,6 +332,104 @@ export async function requestViaMainApi(messages: ChatMsg[], _opts: RequestOptio
   return content;
 }
 
+/* ============ 酒馆连接管理(Connection Manager)的 API 连接预设 ============ */
+
+/** 是否具备通过酒馆连接管理(Connection Manager)调用指定 API 连接预设的条件。 */
+export function connectionProfileAvailable(): boolean {
+  return typeof getContext()?.ConnectionManagerRequestService?.sendRequest === 'function';
+}
+
+function isAsyncIterable(value: unknown): value is AsyncIterable<unknown> {
+  return Boolean(value && typeof value === 'object' && Symbol.asyncIterator in (value as object));
+}
+
+/** 从 ConnectionManagerRequestService.sendRequest 的多种可能返回形态中提取纯文本。 */
+async function extractConnectionProfileContent(res: unknown): Promise<string> {
+  if (typeof res === 'string') return res.trim();
+  if (isAsyncIterable(res)) {
+    let lastText = '';
+    let acc = '';
+    for await (const chunk of res) {
+      if (typeof chunk === 'string') {
+        acc += chunk;
+      } else if (chunk && typeof chunk === 'object') {
+        const obj = chunk as Record<string, any>;
+        // ST 流式生成器常吐累计 text(越来越长)或增量 delta
+        if (typeof obj.text === 'string') {
+          lastText = obj.text;
+        } else if (typeof obj.content === 'string') {
+          lastText = obj.content;
+        } else {
+          const delta = obj?.choices?.[0]?.delta?.content ?? obj?.choices?.[0]?.message?.content;
+          if (typeof delta === 'string') acc += delta;
+        }
+      }
+    }
+    return (lastText || acc).trim();
+  }
+  if (!res || typeof res !== 'object') return '';
+  const data = res as Record<string, any>;
+  if (data.error) {
+    const msg = typeof data.error === 'string' ? data.error : data.error?.message;
+    throw new ApiError(msg || '酒馆 API 预设返回错误');
+  }
+  if (typeof data.content === 'string') return data.content.trim();
+  const nested = data.result ?? data;
+  return extractContent(nested);
+}
+
+/**
+ * 使用酒馆「连接管理(Connection Manager)」里已保存的 API 连接预设发起补全。
+ * 明确传 includePreset: false 与 includeInstruct: false:
+ * 只复用该 API 预设的连接地址/密钥/模型/反代配置,绝不套用酒馆的对话补全预设(RP 预设)。
+ */
+export async function requestViaConnectionProfile(
+  profileId: string,
+  messages: ChatMsg[],
+  opts: RequestOptions & { timeoutSec?: number; maxTokens?: number } = {},
+): Promise<string> {
+  const ctx = getContext();
+  const svc = ctx?.ConnectionManagerRequestService;
+  if (!svc || typeof svc.sendRequest !== 'function') {
+    throw new ApiError('当前酒馆环境不支持 ConnectionManagerRequestService，无法使用酒馆 API 预设');
+  }
+  if (!profileId) {
+    throw new ApiError('未指定有效的酒馆 API 预设 ID');
+  }
+  const timeoutSec = validTimeoutSec(opts.timeoutSec);
+  const maxTokens =
+    typeof opts.maxTokens === 'number' && Number.isFinite(opts.maxTokens) && opts.maxTokens > 0
+      ? Math.floor(opts.maxTokens)
+      : MAIN_API_RESPONSE_LENGTH;
+
+  return withTimeout(timeoutSec, opts.signal, '酒馆 API 预设请求', async signal => {
+    const res = await svc.sendRequest(profileId, messages, maxTokens, {
+      stream: false,
+      signal,
+      extractData: true,
+      includePreset: false,
+      includeInstruct: false,
+    });
+    const content = await extractConnectionProfileContent(res);
+    if (!content) throw new ApiError('酒馆 API 预设返回空内容');
+    return content;
+  });
+}
+
+/** 测试酒馆连接管理里的指定 API 预设连通性。 */
+export async function testConnectionProfile(profileId: string): Promise<{ ok: boolean; message: string }> {
+  try {
+    const reply = await requestViaConnectionProfile(
+      profileId,
+      [{ role: 'user', content: '回复"ok"两个字符即可。' }],
+      { timeoutSec: 60, maxTokens: 128 },
+    );
+    return { ok: true, message: `连通正常,返回:${reply.slice(0, 40)}` };
+  } catch (e) {
+    return { ok: false, message: e instanceof Error ? e.message : String(e) };
+  }
+}
+
 /** 连通性测试:发一条极短请求 */
 export async function testChannel(channel: ApiChannel): Promise<{ ok: boolean; message: string }> {
   const primaryUrl = normalizeUrl(channel.url);
@@ -352,17 +479,26 @@ const STATUS_URL = '/api/backends/chat-completions/status';
  * 只需 url + key,不需要先填 model。
  */
 export async function fetchModels(
-  channel: Pick<ApiChannel, 'url' | 'key'> & Partial<Pick<ApiChannel, 'timeoutSec'>>,
+  channel: Pick<ApiChannel, 'url' | 'key'> & Partial<Pick<ApiChannel, 'timeoutSec' | 'customHeaders'>>,
 ): Promise<string[]> {
   const ctx = getContext();
   if (!ctx) throw new ApiError('SillyTavern 上下文不可用');
   if (!channel.url) throw new ApiError('请先填写 API 地址');
 
-  const body = {
-    chat_completion_source: 'openai',
-    reverse_proxy: normalizeUrl(channel.url),
-    proxy_password: channel.key || '',
-  };
+  const extraHeaders = normalizeCustomHeaders(channel.customHeaders);
+  const hasCustomHeaders = Object.keys(extraHeaders).length > 0;
+  const normalizedUrl = normalizeUrl(channel.url);
+  const body = hasCustomHeaders
+    ? {
+        chat_completion_source: 'custom',
+        custom_url: normalizedUrl,
+        custom_include_headers: JSON.stringify(buildCustomIncludeHeaders(channel.key || '', extraHeaders)),
+      }
+    : {
+        chat_completion_source: 'openai',
+        reverse_proxy: normalizedUrl,
+        proxy_password: channel.key || '',
+      };
 
   const timeoutSec = validTimeoutSec(channel.timeoutSec);
   return withTimeout(timeoutSec, undefined, '拉取模型', async signal => {

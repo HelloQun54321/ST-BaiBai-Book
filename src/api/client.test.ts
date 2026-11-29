@@ -1,9 +1,22 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { ApiChannel } from '@/api/settings';
+import {
+  formatCustomHeadersText,
+  isConnectionProfileAssignment,
+  makeConnectionProfileAssignment,
+  parseConnectionProfileId,
+  parseCustomHeadersText,
+  type ApiChannel,
+} from '@/api/settings';
 import * as context from '@/st/context';
 import type { STContext } from '@/st/context';
 import { RESUMMARY_THINKING_CHECKLIST } from '@/memory/prompts';
-import { buildRequestBody, requestCompletion } from './client';
+import {
+  buildRequestBody,
+  connectionProfileAvailable,
+  fetchModels,
+  requestCompletion,
+  requestViaConnectionProfile,
+} from './client';
 
 const channel: ApiChannel = {
   id: 'ch1',
@@ -120,5 +133,178 @@ describe('visible compression audit transport', () => {
     expect(body.messages[0]).toEqual(messages[0]);
     expect(body.messages).toContainEqual({ role: 'system', content: RESUMMARY_THINKING_CHECKLIST });
     expect(messages).toHaveLength(3);
+  });
+});
+
+describe('自定义请求头(customHeaders)与代理透传', () => {
+  const msgs = [{ role: 'user' as const, content: 'hi' }];
+  const build = (over: Partial<ApiChannel> = {}) =>
+    buildRequestBody({ ...channel, ...over }, msgs, 'https://opencode.ai/zen/go/v1', false);
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('仅配置 customHeaders(未设思考强度) → 走 custom 源并透传 header，不额外发 custom_include_body', () => {
+    const body = build({
+      customHeaders: {
+        'User-Agent': 'opencode/1.0',
+        'X-Custom-Trace': 'abc:123',
+      },
+    });
+    expect(body.chat_completion_source).toBe('custom');
+    expect(body.custom_url).toBe('https://opencode.ai/zen/go/v1');
+    expect(body.custom_include_body).toBeUndefined();
+    expect(JSON.parse(body.custom_include_headers as string)).toEqual({
+      Authorization: 'Bearer k',
+      'User-Agent': 'opencode/1.0',
+      'X-Custom-Trace': 'abc:123',
+    });
+  });
+
+  it('同时配置 customHeaders 与 reasoningEffort → 两者一并透传', () => {
+    const body = build({
+      reasoningEffort: 'medium',
+      customHeaders: { 'HTTP-Referer': 'https://example.com' },
+    });
+    expect(body.chat_completion_source).toBe('custom');
+    expect(JSON.parse(body.custom_include_headers as string)).toEqual({
+      Authorization: 'Bearer k',
+      'HTTP-Referer': 'https://example.com',
+    });
+    expect(JSON.parse(body.custom_include_body as string)).toEqual({
+      reasoning_effort: 'medium',
+    });
+  });
+
+  it('用户显式写了 authorization(不区分大小写) → 覆盖默认 Authorization，不出现大小写重复键', () => {
+    const body = build({
+      customHeaders: {
+        authorization: 'CustomToken xyz',
+        'X-Client': 'bbs',
+      },
+    });
+    const parsed = JSON.parse(body.custom_include_headers as string);
+    expect(parsed).toEqual({
+      authorization: 'CustomToken xyz',
+      'X-Client': 'bbs',
+    });
+    expect(parsed.Authorization).toBeUndefined();
+  });
+
+  it('空对象 customHeaders 不误切 custom 源', () => {
+    expect(build({ customHeaders: {} }).chat_completion_source).toBe('openai');
+  });
+
+  it('fetchModels 在配置 customHeaders 时也走 custom 源并带 custom_include_headers', async () => {
+    vi.spyOn(context, 'getContext').mockReturnValue({
+      getRequestHeaders: () => ({ 'Content-Type': 'application/json' }),
+    } as unknown as STContext);
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      Response.json({ data: [{ id: 'deepseek-v4.1-flash' }] }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const list = await fetchModels({
+      url: 'https://opencode.ai/zen/go/v1',
+      key: 'sk-test',
+      customHeaders: { 'User-Agent': 'opencode/1.0' },
+    });
+    expect(list).toEqual(['deepseek-v4.1-flash']);
+    const reqBody = JSON.parse(fetchMock.mock.calls[0][1]?.body as string);
+    expect(reqBody.chat_completion_source).toBe('custom');
+    expect(reqBody.custom_url).toBe('https://opencode.ai/zen/go/v1');
+    expect(JSON.parse(reqBody.custom_include_headers)).toEqual({
+      Authorization: 'Bearer sk-test',
+      'User-Agent': 'opencode/1.0',
+    });
+  });
+
+  it('parseCustomHeadersText 支持逐行 Key: Value(含 URL 冒号与注释)以及 JSON 对象', () => {
+    const lineRes = parseCustomHeadersText('# 注释\nUser-Agent: opencode/1.0\nHTTP-Referer: https://example.com:8443/path\n');
+    expect(lineRes.error).toBe('');
+    expect(lineRes.headers).toEqual({
+      'User-Agent': 'opencode/1.0',
+      'HTTP-Referer': 'https://example.com:8443/path',
+    });
+    expect(formatCustomHeadersText(lineRes.headers)).toBe(
+      'User-Agent: opencode/1.0\nHTTP-Referer: https://example.com:8443/path',
+    );
+
+    const jsonRes = parseCustomHeadersText('{"User-Agent":"opencode/1.0","X-Flag":1}');
+    expect(jsonRes.error).toBe('');
+    expect(jsonRes.headers).toEqual({ 'User-Agent': 'opencode/1.0', 'X-Flag': '1' });
+
+    expect(parseCustomHeadersText('invalid-line-without-colon').error).not.toBe('');
+    expect(parseCustomHeadersText('{bad json').error).not.toBe('');
+  });
+});
+
+describe('酒馆连接管理(Connection Manager)API 预设调用', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('任务指派前缀编码与解析', () => {
+    const encoded = makeConnectionProfileAssignment('prof-123');
+    expect(encoded).toBe('st_profile:prof-123');
+    expect(isConnectionProfileAssignment(encoded)).toBe(true);
+    expect(parseConnectionProfileId(encoded)).toBe('prof-123');
+    expect(isConnectionProfileAssignment('ch_1')).toBe(false);
+    expect(parseConnectionProfileId('')).toBeNull();
+  });
+
+  it('调用 ConnectionManagerRequestService.sendRequest 时严格关闭补全预设(includePreset=false)', async () => {
+    const sendRequest = vi.fn().mockResolvedValue({ content: '  ok  ' });
+    vi.spyOn(context, 'getContext').mockReturnValue({
+      ConnectionManagerRequestService: { sendRequest },
+    } as unknown as STContext);
+
+    expect(connectionProfileAvailable()).toBe(true);
+    const msgs = [{ role: 'user' as const, content: 'hello' }];
+    const reply = await requestViaConnectionProfile('7a223c3d-90c2-4aca-883d-7d1f94cb59f2', msgs, {
+      maxTokens: 4096,
+    });
+
+    expect(reply).toBe('ok');
+    expect(sendRequest).toHaveBeenCalledOnce();
+    const [profileId, prompt, maxTokens, custom] = sendRequest.mock.calls[0];
+    expect(profileId).toBe('7a223c3d-90c2-4aca-883d-7d1f94cb59f2');
+    expect(prompt).toEqual(msgs);
+    expect(maxTokens).toBe(4096);
+    expect(custom).toMatchObject({
+      stream: false,
+      extractData: true,
+      includePreset: false,
+      includeInstruct: false,
+    });
+    expect(custom.signal).toBeInstanceOf(AbortSignal);
+  });
+
+  it('兼容 result.choices 与异步生成器返回形态', async () => {
+    const sendRequest = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: true, result: { choices: [{ message: { content: 'from-result' } }] } })
+      .mockImplementationOnce(async () => ({
+        async *[Symbol.asyncIterator]() {
+          yield { text: 'hel' };
+          yield { text: 'hello stream' };
+        },
+      }));
+    vi.spyOn(context, 'getContext').mockReturnValue({
+      ConnectionManagerRequestService: { sendRequest },
+    } as unknown as STContext);
+
+    expect(await requestViaConnectionProfile('p1', [{ role: 'user', content: 'a' }])).toBe('from-result');
+    expect(await requestViaConnectionProfile('p1', [{ role: 'user', content: 'b' }])).toBe('hello stream');
+  });
+
+  it('宿主缺少 ConnectionManagerRequestService 时明确报错', async () => {
+    vi.spyOn(context, 'getContext').mockReturnValue({} as unknown as STContext);
+    expect(connectionProfileAvailable()).toBe(false);
+    await expect(
+      requestViaConnectionProfile('p1', [{ role: 'user', content: 'a' }]),
+    ).rejects.toThrow('ConnectionManagerRequestService');
   });
 });
