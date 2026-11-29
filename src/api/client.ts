@@ -380,8 +380,9 @@ async function extractConnectionProfileContent(res: unknown): Promise<string> {
 
 /**
  * 使用酒馆「连接管理(Connection Manager)」里已保存的 API 连接预设发起补全。
- * 明确传 includePreset: false 与 includeInstruct: false:
- * 只复用该 API 预设的连接地址/密钥/模型/反代配置,绝不套用酒馆的对话补全预设(RP 预设)。
+ * 传 includePreset: true 以保留该连接预设关联的自定义请求头(include_headers / additional_parameters_by_source，
+ * 如 opencode go 必需的 x-opencode-session)与附加请求体参数；由于显式传入消息数组 messages，
+ * ST 不会注入对话补全预设里的 RP 提示词列表(prompt_order)，同时关闭 includeInstruct 避免文本补全模板干扰。
  */
 export async function requestViaConnectionProfile(
   profileId: string,
@@ -407,7 +408,7 @@ export async function requestViaConnectionProfile(
       stream: false,
       signal,
       extractData: true,
-      includePreset: false,
+      includePreset: true,
       includeInstruct: false,
     });
     const content = await extractConnectionProfileContent(res);

@@ -1008,7 +1008,7 @@ function exportPublicApiDocument() {
         </div>
         <div v-if="hasConnectionManager || connectionProfiles.length" class="bbs-profile-bar">
           <span class="bbs-field-hint bbs-profile-hint">
-            已读取 {{ connectionProfiles.length }} 个酒馆 API 预设（仅借用 API 连接，不套用补全预设）
+            已读取 {{ connectionProfiles.length }} 个酒馆 API 预设（自动沿用其连接与自定义请求头，不混入对话提示词）
           </span>
           <div class="bbs-profile-actions">
             <button

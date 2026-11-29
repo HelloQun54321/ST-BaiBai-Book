@@ -255,7 +255,7 @@ describe('酒馆连接管理(Connection Manager)API 预设调用', () => {
     expect(parseConnectionProfileId('')).toBeNull();
   });
 
-  it('调用 ConnectionManagerRequestService.sendRequest 时严格关闭补全预设(includePreset=false)', async () => {
+  it('调用 ConnectionManagerRequestService.sendRequest 时启用 includePreset 以保留自定义请求头并关闭 instruct', async () => {
     const sendRequest = vi.fn().mockResolvedValue({ content: '  ok  ' });
     vi.spyOn(context, 'getContext').mockReturnValue({
       ConnectionManagerRequestService: { sendRequest },
@@ -276,7 +276,7 @@ describe('酒馆连接管理(Connection Manager)API 预设调用', () => {
     expect(custom).toMatchObject({
       stream: false,
       extractData: true,
-      includePreset: false,
+      includePreset: true,
       includeInstruct: false,
     });
     expect(custom.signal).toBeInstanceOf(AbortSignal);
